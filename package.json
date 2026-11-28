@@ -1,6 +1,6 @@
 {
   "name": "release-sandbox",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "private": true,
   "description": "Sandbox to test releases that push to a protected main branch",
   "type": "module",
