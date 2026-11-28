@@ -1,0 +1,21 @@
+{
+  "$schema": "https://unpkg.com/release-it@19/schema/release-it.json",
+  "plugins": {
+    "@release-it/conventional-changelog": {
+      "infile": "CHANGELOG.md",
+      "preset": { "name": "conventionalcommits" }
+    }
+  },
+  "git": {
+    "requireCleanWorkingDir": false,
+    "tagName": "v${version}",
+    "commitMessage": "chore: release v${version}"
+  },
+  "github": {
+    "release": true,
+    "releaseName": "release-sandbox ${version}"
+  },
+  "npm": {
+    "publish": false
+  }
+}
