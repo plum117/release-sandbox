@@ -1,0 +1,16 @@
+{
+  "name": "rs-cddl",
+  "version": "0.1.0",
+  "description": "Sandbox package for the release flow test",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/index.js",
+  "files": [
+    "src"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/plum117/release-sandbox.git",
+    "directory": "packages/rs-cddl"
+  }
+}
