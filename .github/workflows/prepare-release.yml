@@ -28,6 +28,11 @@ concurrency:
 
 permissions: {}
 
+# bash adds pipefail, so a failed command before a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 env:
   # Release order: the first package is a workspace:* dependency of the others.
   PACKAGES: rs-cddl rs-cddl2ts
@@ -111,6 +116,10 @@ jobs:
             new=${new#v}
             # The same scoped notes that NPM Publish puts in the GitHub release.
             notes=$(cd "$dir" && pnpm exec release-it "$new" --config .release-it.ts --changelog --ci | sed -n '/^## /,$p')
+            if [ -z "$notes" ]; then
+              echo "::error::release-it made no release notes for $name $new."
+              exit 1
+            fi
             printf '<details><summary>%s %s</summary>\n\n%s\n\n</details>\n\n' "$name" "$new" "$notes" >> "$RUNNER_TEMP/notes.md"
             rows+="| $name | $old | $new |"$'\n'
             tags+="${tags:+, }\`$name-v$new\`"

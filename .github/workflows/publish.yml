@@ -16,6 +16,11 @@ concurrency:
 
 permissions: {}
 
+# bash adds pipefail, so a failed command before a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 env:
   # Release order: the first package is a workspace:* dependency of the others.
   PACKAGES: rs-cddl rs-cddl2ts
@@ -104,10 +109,15 @@ jobs:
         run: |
           version=$(node -p "require('./packages/$PKG/package.json').version")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          git checkout -q --detach HEAD^
-          (cd "packages/$PKG" && pnpm exec release-it "$version" --config .release-it.ts --changelog --ci) \
+          # release-it needs a branch, not a detached HEAD.
+          git switch -q -c release-notes HEAD^
+          (cd "packages/$PKG" && pnpm exec release-it "$version" --config .release-it.ts --changelog --ci --no-git.requireUpstream) \
             | sed -n '/^## /,$p' > "$RUNNER_TEMP/notes.md"
-          git checkout -q --detach "$GITHUB_SHA"
+          git switch -q --detach "$GITHUB_SHA"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "::error::release-it made no release notes for $PKG $version."
+            exit 1
+          fi
           cat "$RUNNER_TEMP/notes.md"
       - name: Build Package
         run: pnpm run build
@@ -224,10 +234,15 @@ jobs:
         run: |
           version=$(node -p "require('./packages/$PKG/package.json').version")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          git checkout -q --detach HEAD^
-          (cd "packages/$PKG" && pnpm exec release-it "$version" --config .release-it.ts --changelog --ci) \
+          # release-it needs a branch, not a detached HEAD.
+          git switch -q -c release-notes HEAD^
+          (cd "packages/$PKG" && pnpm exec release-it "$version" --config .release-it.ts --changelog --ci --no-git.requireUpstream) \
             | sed -n '/^## /,$p' > "$RUNNER_TEMP/notes.md"
-          git checkout -q --detach "$GITHUB_SHA"
+          git switch -q --detach "$GITHUB_SHA"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "::error::release-it made no release notes for $PKG $version."
+            exit 1
+          fi
           cat "$RUNNER_TEMP/notes.md"
       - name: Build Package
         run: pnpm run build
