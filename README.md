@@ -1,61 +1,33 @@
 # release-sandbox
 
-A test project to learn how a release workflow pushes a version commit to a
-protected `main` branch. It copies the release flow of
-[webdriverio/cddl](https://github.com/webdriverio/cddl), but it does not
-publish to npm (`npm.publish: false` in `.release-it.json`).
+A test copy of the [webdriverio/cddl](https://github.com/webdriverio/cddl) release flow.
+`main` requires a PR, and no bot, token or GitHub App can push to it.
 
-## The problem
+Two packages copy the cddl layout: `rs-cddl` (like `cddl`) and `rs-cddl2ts`
+(like `cddl2ts`, it depends on `rs-cddl` with `workspace:*`). The repository
+variable `NPM_DRY_RUN=true` makes the publish a `pnpm publish --dry-run`, and
+the tag stands in for "the version is on npm". cddl does not set it.
 
-`release-it` changes `package.json` and `CHANGELOG.md`, makes a commit and a
-tag, and pushes them to `main`. When `main` requires pull requests, the push
-from `GITHUB_TOKEN` (`github-actions[bot]`) is refused. You cannot add
-`GITHUB_TOKEN` to a ruleset bypass list in a safe way: each workflow on each
-branch has that token.
+## Release flow
 
-## The solution: four parts
+1. Actions → **Prepare Release** → select `package` (one or `all`) and `releaseType`.
+2. The workflow bumps `packages/<pkg>/package.json`, commits under your name on
+   `release/<run number>`, opens the version PR, and starts **Test** on it.
+   (A PR that `GITHUB_TOKEN` opens starts no workflow by itself.)
+3. Review the PR. Squash merge it when `unit (24.x)` passes.
+4. The merge starts **NPM Publish** on the merge commit. Its `approve` job waits
+   for a reviewer of the `release` environment.
+5. Click **Review deployments → Approve and deploy**.
+6. For each package (`rs-cddl` first), the job makes the release notes, builds,
+   tests, publishes, pushes the tag `<pkg>-v<version>`, and creates the GitHub release.
 
-| Part | Where | What it does |
+If a step fails, use **Re-run failed jobs**. Each step skips itself when it is already done.
+
+## Settings this flow needs
+
+| Setting | Where | Value |
 |---|---|---|
-| 1. Ruleset "Main" | Settings → Rules → Rulesets | Requires a PR and the `unit` check on `main`. Blocks force push and deletion. |
-| 2. GitHub App | Your profile → Settings → Developer settings → GitHub Apps | A dedicated identity for the release. It has **Contents: Read and write** only. |
-| 3. Bypass actor | Ruleset "Main" → Bypass list | The app can push directly to `main` (mode **Always**). Nothing else can. |
-| 4. Environment `release` | Settings → Environments | Keeps the app key. Only runs dispatched from `main` can read it. |
-
-During a release (`.github/workflows/release.yml`):
-
-1. `actions/create-github-app-token` uses the app key to get a token that is
-   valid for 1 hour, for this repository only.
-2. `actions/checkout` saves that token in the git credentials.
-3. `release-it` pushes the commit and the tag with the app token. The ruleset
-   lets the push go through because the app is a bypass actor.
-4. `release-it` creates the GitHub release with `GITHUB_TOKEN`. A release is
-   not a push to `main`, so the ruleset does not apply.
-
-## Setup
-
-1. Create the GitHub App:
-   - Profile → Settings → Developer settings → GitHub Apps → New GitHub App.
-   - Homepage URL: this repository URL. Webhook: clear **Active**.
-   - Repository permissions: **Contents: Read and write**. No other permission.
-   - Where can this app be installed: **Only on this account**.
-   - After you create it, copy the **Client ID** and generate a private key
-     (a `.pem` file is downloaded).
-   - Install App → only select repository `release-sandbox`.
-2. Put the app values in the `release` environment:
-   ```sh
-   gh variable set RELEASE_APP_CLIENT_ID --env release -R plum117/release-sandbox --body "<client id>"
-   gh secret set RELEASE_APP_PRIVATE_KEY --env release -R plum117/release-sandbox < path/to/key.pem
-   ```
-   Then delete the `.pem` file from your disk.
-3. Ruleset "Main" → Bypass list → Add bypass → select the app → mode **Always**.
-
-## Tests to do
-
-| Test | Expected result |
-|---|---|
-| `git push origin main` with a local commit | Refused: changes must be made through a pull request. |
-| Open a PR, wait for `unit`, squash merge | Merged. |
-| Run "Release" from `main` before setup step 3 | `git push` fails in the Release step. |
-| Run "Release" from `main` after setup | Commit `chore: release v0.0.1` and tag `v0.0.1` on `main`, plus a GitHub release. |
-| Run "Release" from a different branch | The job stops: the `release` environment only accepts `main`. |
+| Ruleset "Main" | Settings → Rules | PR required, squash only, check `unit (24.x)`, no bypass for apps or bots |
+| Actions can create PRs | Settings → Actions → General | "Allow GitHub Actions to create and approve pull requests" on |
+| Environment `release` | Settings → Environments | Deployments from `main` only, required reviewers |
+| Variable `NPM_DRY_RUN` | Settings → Secrets and variables → Actions | `true` (sandbox only) |

@@ -1,0 +1,288 @@
+name: NPM Publish
+
+# Starts on the merge of a version PR (see prepare-release.yml) and publishes exactly that commit,
+# so the npm package, its provenance and the tag all point to the same code.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/*/package.json'
+
+# Static group: releases must never run in parallel.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # Release order: the first package is a workspace:* dependency of the others.
+  PACKAGES: rs-cddl rs-cddl2ts
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      releaseFirst: ${{ steps.set.outputs.releaseFirst }}
+      dependents: ${{ steps.set.outputs.dependents }}
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - id: set
+        # A version with no tag is not released yet; a normal PR that touches package.json selects nothing.
+        run: |
+          first=${PACKAGES%% *}
+          releaseFirst=false
+          dependents=()
+          for name in $PACKAGES; do
+            version=$(node -p "require('./packages/$name/package.json').version")
+            if git rev-parse -q --verify "refs/tags/$name-v$version" >/dev/null; then
+              echo "$name $version: already tagged, skipping"
+            elif [ "$name" = "$first" ]; then
+              echo "$name $version: no tag, releasing"
+              releaseFirst=true
+            else
+              echo "$name $version: no tag, releasing"
+              dependents+=("$name")
+            fi
+          done
+          if [ ${#dependents[@]} -eq 0 ]; then
+            dependents_json="[]"
+          else
+            dependents_json=$(printf '%s\n' "${dependents[@]}" | jq -R . | jq -sc .)
+          fi
+          echo "releaseFirst=$releaseFirst" >> "$GITHUB_OUTPUT"
+          echo "dependents=$dependents_json" >> "$GITHUB_OUTPUT"
+
+  # One approval for all the packages of this run. Required reviewers: project-publishers.
+  approve:
+    needs: select
+    if: ${{ needs.select.outputs.releaseFirst == 'true' || needs.select.outputs.dependents != '[]' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - run: echo "Release approved"
+
+  release-first:
+    needs: [select, approve]
+    if: ${{ needs.select.outputs.releaseFirst == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the tag, create the GitHub release
+      actions: read # read who approved the release environment
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - name: Select Package
+        run: echo "PKG=${PACKAGES%% *}" >> "$GITHUB_ENV"
+      - name: Clone Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # release-it reads the previous tag for the release notes
+          fetch-tags: true
+      - name: Setup PNPM
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Setup Node Version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+          # the runner cache can hold a 24.x below the engines floor
+          check-latest: true
+          cache: 'pnpm'
+          registry-url: https://registry.npmjs.org/
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Release Notes
+        id: notes
+        # On the parent commit, so the version commit itself is not in the notes.
+        run: |
+          version=$(node -p "require('./packages/$PKG/package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          git checkout -q --detach HEAD^
+          (cd "packages/$PKG" && pnpm exec release-it "$version" --config .release-it.ts --changelog --ci) \
+            | sed -n '/^## /,$p' > "$RUNNER_TEMP/notes.md"
+          git checkout -q --detach "$GITHUB_SHA"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Build Package
+        run: pnpm run build
+        env:
+          NODE_ENV: production
+      - name: Validates compiling, typechecks, unit tests and CLI tests
+        run: pnpm run checks:all
+      - name: Publish to npm
+        env:
+          VERSION: ${{ steps.notes.outputs.version }}
+          DRY_RUN: ${{ vars.NPM_DRY_RUN == 'true' }}
+          NPM_CONFIG_PROVENANCE: ${{ vars.NPM_DRY_RUN != 'true' }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            echo "NPM_DRY_RUN: the tag stands in for the npm version"
+            published=$(git tag -l "$PKG-v$VERSION")
+          else
+            published=$(npm view "$PKG@$VERSION" version 2>/dev/null || true)
+          fi
+          if [ -n "$published" ]; then
+            echo "$PKG@$VERSION is already published, skipping"
+            exit 0
+          fi
+          cd "packages/$PKG"
+          pnpm publish --access public --no-git-checks ${{ vars.NPM_DRY_RUN == 'true' && '--dry-run' || '' }}
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.notes.outputs.version }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_ID: ${{ github.actor_id }}
+        run: |
+          tag="$PKG-v$VERSION"
+          existing=$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)
+          if [ "$existing" = "$GITHUB_SHA" ]; then
+            echo "$tag already points to this commit, skipping"
+            exit 0
+          elif [ -n "$existing" ]; then
+            echo "::error::$tag already points to $existing, not to $GITHUB_SHA."
+            exit 1
+          fi
+          approvers=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[].user.login] | unique | map("@" + .) | join(", ")')
+          git config user.name "$ACTOR"
+          git config user.email "${ACTOR_ID}+${ACTOR}@users.noreply.github.com"
+          git tag -a "$tag" -m "$PKG $VERSION" -m "Merged by @$ACTOR, approved by ${approvers:-nobody}." "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.notes.outputs.version }}
+        run: |
+          tag="$PKG-v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "The $tag release already exists, skipping"
+            exit 0
+          fi
+          gh release create "$tag" --verify-tag --title "$PKG $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+
+  release-dependents:
+    needs: [select, approve, release-first]
+    # Proceeds if release-first succeeded or was skipped (not in this release), but not if it failed.
+    if: ${{ !failure() && !cancelled() && needs.select.outputs.dependents != '[]' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        package: ${{ fromJson(needs.select.outputs.dependents) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the tag, create the GitHub release
+      actions: read # read who approved the release environment
+      id-token: write # npm trusted publishing and provenance
+    env:
+      PKG: ${{ matrix.package }}
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # release-it reads the previous tag for the release notes
+          fetch-tags: true
+      - name: Setup PNPM
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Setup Node Version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+          # the runner cache can hold a 24.x below the engines floor
+          check-latest: true
+          cache: 'pnpm'
+          registry-url: https://registry.npmjs.org/
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Check First Package Is Published
+        # pnpm publish writes the workspace version of the first package in place of workspace:*.
+        env:
+          DRY_RUN: ${{ vars.NPM_DRY_RUN == 'true' }}
+        run: |
+          first=${PACKAGES%% *}
+          version=$(node -p "require('./packages/$first/package.json').version")
+          git fetch -q --tags origin
+          if [ "$DRY_RUN" = true ]; then
+            published=$(git tag -l "$first-v$version")
+          else
+            published=$(npm view "$first@$version" version 2>/dev/null || true)
+          fi
+          if [ -z "$published" ]; then
+            echo "::error::$PKG depends on $first@$version, which is not published. Release $first first."
+            exit 1
+          fi
+      - name: Release Notes
+        id: notes
+        # On the parent commit, so the version commit itself is not in the notes.
+        run: |
+          version=$(node -p "require('./packages/$PKG/package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          git checkout -q --detach HEAD^
+          (cd "packages/$PKG" && pnpm exec release-it "$version" --config .release-it.ts --changelog --ci) \
+            | sed -n '/^## /,$p' > "$RUNNER_TEMP/notes.md"
+          git checkout -q --detach "$GITHUB_SHA"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Build Package
+        run: pnpm run build
+        env:
+          NODE_ENV: production
+      - name: Validates compiling, typechecks, unit tests and CLI tests
+        run: pnpm run checks:all
+      - name: Publish to npm
+        env:
+          VERSION: ${{ steps.notes.outputs.version }}
+          DRY_RUN: ${{ vars.NPM_DRY_RUN == 'true' }}
+          NPM_CONFIG_PROVENANCE: ${{ vars.NPM_DRY_RUN != 'true' }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            echo "NPM_DRY_RUN: the tag stands in for the npm version"
+            published=$(git tag -l "$PKG-v$VERSION")
+          else
+            published=$(npm view "$PKG@$VERSION" version 2>/dev/null || true)
+          fi
+          if [ -n "$published" ]; then
+            echo "$PKG@$VERSION is already published, skipping"
+            exit 0
+          fi
+          cd "packages/$PKG"
+          pnpm publish --access public --no-git-checks ${{ vars.NPM_DRY_RUN == 'true' && '--dry-run' || '' }}
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.notes.outputs.version }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_ID: ${{ github.actor_id }}
+        run: |
+          tag="$PKG-v$VERSION"
+          existing=$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)
+          if [ "$existing" = "$GITHUB_SHA" ]; then
+            echo "$tag already points to this commit, skipping"
+            exit 0
+          elif [ -n "$existing" ]; then
+            echo "::error::$tag already points to $existing, not to $GITHUB_SHA."
+            exit 1
+          fi
+          approvers=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[].user.login] | unique | map("@" + .) | join(", ")')
+          git config user.name "$ACTOR"
+          git config user.email "${ACTOR_ID}+${ACTOR}@users.noreply.github.com"
+          git tag -a "$tag" -m "$PKG $VERSION" -m "Merged by @$ACTOR, approved by ${approvers:-nobody}." "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.notes.outputs.version }}
+        run: |
+          tag="$PKG-v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "The $tag release already exists, skipping"
+            exit 0
+          fi
+          gh release create "$tag" --verify-tag --title "$PKG $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
